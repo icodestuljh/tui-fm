@@ -3,9 +3,9 @@
 use anyhow::{bail, Context, Result};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use crate::app::App;

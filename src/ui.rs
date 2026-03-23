@@ -9,7 +9,7 @@ use ratatui::{
 use crate::app::{self, App, InputMode, SortBy};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    let area = frame.area();
+    let area = frame.size();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
