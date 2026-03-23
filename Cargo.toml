@@ -1,0 +1,23 @@
+[package]
+name = "tui-fm"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+ratatui = "0.26"
+crossterm = { version = "0.28", features = ["event-stream"] }
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["std"] }
+humansize = "2.1"
+# 压缩/解压
+zip = "0.6"
+tar = "0.4"
+flate2 = "1.0"
+# 加密
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+rand = "0.8"
+hex = "0.4"
