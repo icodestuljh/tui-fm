@@ -138,6 +138,84 @@ pub struct Clipboard {
     pub is_cut: bool,
 }
 
+// ── Launch mode for external programs ────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+pub enum LaunchMode {
+    /// Suspend TUI, run blocking, restore TUI after (e.g. vim, less)
+    Terminal,
+    /// Fire and forget — GUI app, no terminal needed (e.g. firefox, eog)
+    Detached,
+}
+
+/// Check if a file extension is likely a text/code file (should open in $EDITOR).
+pub fn is_text_file(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    matches!(
+        ext_of(&lower),
+        "txt"
+            | "md"
+            | "log"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "jsx"
+            | "tsx"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "go"
+            | "java"
+            | "rb"
+            | "php"
+            | "lua"
+            | "vim"
+            | "conf"
+            | "cfg"
+            | "ini"
+            | "env"
+            | "csv"
+            | "sql"
+            | "diff"
+            | "patch"
+            | "tex"
+            | "bib"
+            | "makefile"
+            | "cmake"
+            | "nix"
+            | "zig"
+            | "el"
+            | "lisp"
+            | "clj"
+    ) || lower == "makefile"
+        || lower == "dockerfile"
+        || lower == "cargo.lock"
+        || lower.starts_with(".git")
+        || lower.starts_with(".env")
+}
+
+/// Get the user's preferred editor.
+pub fn editor() -> String {
+    std::env::var("EDITOR")
+        .or_else(|_| std::env::var("VISUAL"))
+        .unwrap_or_else(|_| "vi".to_string())
+}
+
 // ── App ──────────────────────────────────────────────────────────────────────
 
 pub struct App {
@@ -215,11 +293,9 @@ impl App {
                     .cmp(&(!b.is_dir))
                     .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             }),
-            SortBy::Size => entries.sort_by(|a, b| {
-                (!a.is_dir)
-                    .cmp(&(!b.is_dir))
-                    .then(b.size.cmp(&a.size))
-            }),
+            SortBy::Size => {
+                entries.sort_by(|a, b| (!a.is_dir).cmp(&(!b.is_dir)).then(b.size.cmp(&a.size)))
+            }
             SortBy::Modified => entries.sort_by(|a, b| {
                 (!a.is_dir)
                     .cmp(&(!b.is_dir))
@@ -358,22 +434,35 @@ impl App {
 
     // ── Navigation ───────────────────────────────────────────────────────────
 
-    pub fn enter_selected(&mut self) -> Result<()> {
+    /// Returns Some((program, args, mode)) when an external program should be launched.
+    pub fn enter_selected(&mut self) -> Result<Option<(String, Vec<PathBuf>, LaunchMode)>> {
         if let Some(entry) = self.selected().cloned() {
             if entry.is_dir {
                 self.current_dir = entry.path.clone();
                 self.reload()?;
-                self.list_state
-                    .select(if self.entries.is_empty() { None } else { Some(0) });
+                self.list_state.select(if self.entries.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                });
                 self.preview_scroll = 0;
                 self.set_status(&format!("Entered: {}", entry.name), false);
+            } else if is_text_file(&entry.name) {
+                // Text file → open in $EDITOR, blocking
+                let ed = editor();
+                self.set_status(&format!("Opening in {}: {}", ed, entry.name), false);
+                return Ok(Some((ed, vec![entry.path], LaunchMode::Terminal)));
             } else {
-                // xdg-open on Linux
-                Command::new("xdg-open").arg(&entry.path).spawn().ok();
+                // Non-text → xdg-open, detached (GUI app)
                 self.set_status(&format!("Opening: {}", entry.name), false);
+                return Ok(Some((
+                    "xdg-open".into(),
+                    vec![entry.path],
+                    LaunchMode::Detached,
+                )));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn go_parent(&mut self) -> Result<()> {
@@ -381,9 +470,7 @@ impl App {
             let prev = self.current_dir.clone();
             self.current_dir = parent;
             self.reload()?;
-            let prev_name = prev
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string());
+            let prev_name = prev.file_name().map(|n| n.to_string_lossy().to_string());
             if let Some(name) = prev_name {
                 let idx = self
                     .entries
@@ -443,7 +530,9 @@ impl App {
         }
 
         let mut renamed = 0;
-        let is_sed = pattern.starts_with("s/") && pattern.ends_with('/') && pattern.matches('/').count() == 3;
+        let is_sed = pattern.starts_with("s/")
+            && pattern.ends_with('/')
+            && pattern.matches('/').count() == 3;
 
         for (i, src) in paths.iter().enumerate() {
             let old_name = match src.file_name() {
@@ -591,18 +680,17 @@ impl App {
 
     // ── Open-with ────────────────────────────────────────────────────────────
 
-    pub fn open_with(&self, program: &str) -> Result<()> {
+    /// Returns Some((program, paths, mode)) for the caller to launch externally.
+    pub fn open_with(
+        &mut self,
+        program: &str,
+    ) -> Result<Option<(String, Vec<PathBuf>, LaunchMode)>> {
         let paths = self.effective_paths();
         if paths.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let mut cmd = Command::new(program);
-        for p in &paths {
-            cmd.arg(p);
-        }
-        cmd.spawn()
-            .map_err(|e| anyhow::anyhow!("Cannot launch '{}': {}", program, e))?;
-        Ok(())
+        self.set_status(&format!("Opening with: {}", program), false);
+        Ok(Some((program.to_string(), paths, LaunchMode::Terminal)))
     }
 
     // ── Shell command ────────────────────────────────────────────────────────
@@ -665,11 +753,7 @@ impl App {
         if let Some(&first) = self.search_matches.first() {
             self.list_state.select(Some(first));
             self.set_status(
-                &format!(
-                    "{} match(es) for '{}'",
-                    self.search_matches.len(),
-                    query
-                ),
+                &format!("{} match(es) for '{}'", self.search_matches.len(), query),
                 false,
             );
         } else {
@@ -711,26 +795,40 @@ impl App {
         };
 
         // Canonicalize to resolve .. and symlinks
-        let canonical = fs::canonicalize(&expanded)
-            .unwrap_or(expanded.clone());
+        let canonical = fs::canonicalize(&expanded).unwrap_or(expanded.clone());
 
         if canonical.is_dir() {
             self.current_dir = canonical;
             self.reload()?;
-            self.list_state
-                .select(if self.entries.is_empty() { None } else { Some(0) });
-            self.set_status(&format!("Navigated to: {}", self.current_dir.display()), false);
+            self.list_state.select(if self.entries.is_empty() {
+                None
+            } else {
+                Some(0)
+            });
+            self.set_status(
+                &format!("Navigated to: {}", self.current_dir.display()),
+                false,
+            );
         } else if canonical.is_file() {
             // If user pointed to a file, go to its parent and select it
             if let Some(parent) = canonical.parent() {
                 self.current_dir = parent.to_path_buf();
                 self.reload()?;
-                let fname = canonical.file_name().map(|n| n.to_string_lossy().to_string());
+                let fname = canonical
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string());
                 if let Some(name) = fname {
-                    let idx = self.entries.iter().position(|e| e.name == name).unwrap_or(0);
+                    let idx = self
+                        .entries
+                        .iter()
+                        .position(|e| e.name == name)
+                        .unwrap_or(0);
                     self.list_state.select(Some(idx));
                 }
-                self.set_status(&format!("Navigated to: {}", self.current_dir.display()), false);
+                self.set_status(
+                    &format!("Navigated to: {}", self.current_dir.display()),
+                    false,
+                );
             }
         } else {
             self.set_status(&format!("Not found: {}", expanded.display()), true);
@@ -787,9 +885,7 @@ impl App {
         );
 
         if entry.is_dir {
-            let count = fs::read_dir(&entry.path)
-                .map(|d| d.count())
-                .unwrap_or(0);
+            let count = fs::read_dir(&entry.path).map(|d| d.count()).unwrap_or(0);
             format!("{}\n── Contents: {} item(s)", info, count)
         } else if entry.size > 16384 {
             format!("{}\n── Large / binary file", info)

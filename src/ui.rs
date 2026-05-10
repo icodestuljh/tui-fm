@@ -172,10 +172,13 @@ fn render_file_list(frame: &mut Frame, app: &mut App, area: Rect) {
             let marker = if is_selected { "●" } else { " " };
 
             let max_name = (area.width as usize).saturating_sub(22).max(10);
-            let name = if e.name.len() > max_name {
-                format!("{}~", &e.name[..max_name - 1])
+            let char_count = e.name.chars().count();
+            let name = if char_count > max_name {
+                let truncated: String = e.name.chars().take(max_name - 1).collect();
+                format!("{}~", truncated)
             } else {
-                format!("{:<w$}", e.name, w = max_name)
+                let padding = max_name.saturating_sub(char_count);
+                format!("{}{}", e.name, " ".repeat(padding))
             };
 
             let badge = if e.is_readonly { "R" } else { " " };
@@ -219,10 +222,7 @@ fn render_file_list(frame: &mut Frame, app: &mut App, area: Rect) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Blue))
-                .title(Span::styled(
-                    title,
-                    Style::default().fg(Color::LightGreen),
-                )),
+                .title(Span::styled(title, Style::default().fg(Color::LightGreen))),
         )
         .highlight_style(
             Style::default()
@@ -254,10 +254,7 @@ fn render_preview(frame: &mut Frame, app: &App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Blue))
-                    .title(Span::styled(
-                        title,
-                        Style::default().fg(Color::Magenta),
-                    )),
+                    .title(Span::styled(title, Style::default().fg(Color::Magenta))),
             )
             .wrap(Wrap { trim: false })
             .scroll((app.preview_scroll, 0))
@@ -292,7 +289,10 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             " Rename ",
         ),
         InputMode::BulkRename => (
-            format!("  Bulk rename (s/old/new/ or prefix_{{}}): {}_", app.input_buffer),
+            format!(
+                "  Bulk rename (s/old/new/ or prefix_{{}}): {}_",
+                app.input_buffer
+            ),
             Color::Yellow,
             " Bulk Rename ",
         ),
@@ -380,9 +380,7 @@ fn render_openwith_popup(frame: &mut Frame, app: &App, area: Rect) {
     let target = if !app.selected_paths.is_empty() {
         format!("{} selected item(s)", app.selected_paths.len())
     } else {
-        app.selected()
-            .map(|e| e.name.clone())
-            .unwrap_or_default()
+        app.selected().map(|e| e.name.clone()).unwrap_or_default()
     };
 
     let lines = vec![
@@ -568,10 +566,7 @@ fn render_crypto_pass_popup(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         "Decrypting"
     };
-    let fname = app
-        .selected()
-        .map(|e| e.name.as_str())
-        .unwrap_or("");
+    let fname = app.selected().map(|e| e.name.as_str()).unwrap_or("");
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(""),

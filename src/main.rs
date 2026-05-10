@@ -11,9 +11,66 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::io;
+use std::{io, path::PathBuf, process::Command};
 
-use app::{App, InputMode};
+use app::{App, InputMode, LaunchMode};
+
+/// Launch an external program. Terminal mode suspends TUI; Detached mode fires and forgets.
+fn spawn_external(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    program: &str,
+    args: &[PathBuf],
+    mode: &LaunchMode,
+) -> Result<()> {
+    match mode {
+        LaunchMode::Terminal => {
+            // Leave TUI
+            disable_raw_mode()?;
+            execute!(
+                terminal.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture
+            )?;
+            terminal.show_cursor()?;
+
+            // Run blocking — wait for the program to exit
+            let status = Command::new(program).args(args).status();
+
+            if let Err(e) = status {
+                eprintln!("Failed to run '{}': {}", program, e);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+
+            // Restore TUI
+            enable_raw_mode()?;
+            execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                EnableMouseCapture
+            )?;
+            terminal.hide_cursor()?;
+            terminal.clear()?;
+        }
+        LaunchMode::Detached => {
+            // Fire and forget — GUI apps don't need the terminal
+            Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok();
+        }
+    }
+    Ok(())
+}
+
+/// Return value from handle_key.
+enum Action {
+    Continue,
+    Quit,
+    Spawn(String, Vec<PathBuf>, LaunchMode),
+}
 
 fn main() -> Result<()> {
     enable_raw_mode()?;
@@ -31,7 +88,13 @@ fn main() -> Result<()> {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     match handle_key(&mut app, key.code, key.modifiers) {
-                        Ok(q) => quit = q,
+                        Ok(Action::Quit) => quit = true,
+                        Ok(Action::Spawn(prog, args, mode)) => {
+                            if let Err(e) = spawn_external(&mut terminal, &prog, &args, &mode) {
+                                app.set_status(&e.to_string(), true);
+                            }
+                        }
+                        Ok(Action::Continue) => {}
                         Err(e) => app.set_status(&e.to_string(), true),
                     }
                 }
@@ -48,15 +111,24 @@ fn main() -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
-    // cd-on-exit — print the directory so the shell wrapper can cd into it
+    // cd-on-exit — write to the tempfile specified by TUIFM_CD_FILE
     if let Some(ref dir) = app.cd_on_exit {
-        println!("__TUIFM_CD__:{}", dir.display());
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if let Ok(f) = std::env::var("TUIFM_CD_FILE") {
+            let _ = std::fs::write(&f, canonical.display().to_string());
+        } else {
+            // No wrapper detected — print a hint
+            eprintln!(
+                "cd: {}\n(Use the `fm` shell function to cd-on-exit. See fm-wrapper.sh)",
+                canonical.display()
+            );
+        }
     }
 
     Ok(())
 }
 
-fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Action> {
     use InputMode::*;
     match app.input_mode.clone() {
         Normal => handle_normal(app, code, mods),
@@ -69,7 +141,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> 
     }
 }
 
-fn handle_confirm_delete(app: &mut App, code: KeyCode) -> Result<bool> {
+fn handle_confirm_delete(app: &mut App, code: KeyCode) -> Result<Action> {
     if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
         if let Err(e) = app.delete_selected() {
             app.set_status(&e.to_string(), true);
@@ -78,10 +150,10 @@ fn handle_confirm_delete(app: &mut App, code: KeyCode) -> Result<bool> {
         app.set_status("Cancelled", false);
     }
     app.input_mode = InputMode::Normal;
-    Ok(false)
+    Ok(Action::Continue)
 }
 
-fn handle_attr_menu(app: &mut App, code: KeyCode) -> Result<bool> {
+fn handle_attr_menu(app: &mut App, code: KeyCode) -> Result<Action> {
     match code {
         KeyCode::Esc => {
             app.input_mode = InputMode::Normal;
@@ -97,10 +169,10 @@ fn handle_attr_menu(app: &mut App, code: KeyCode) -> Result<bool> {
         }
         _ => {}
     }
-    Ok(false)
+    Ok(Action::Continue)
 }
 
-fn handle_archive_menu(app: &mut App, code: KeyCode) -> Result<bool> {
+fn handle_archive_menu(app: &mut App, code: KeyCode) -> Result<Action> {
     match code {
         KeyCode::Esc => {
             app.input_mode = InputMode::Normal;
@@ -111,9 +183,7 @@ fn handle_archive_menu(app: &mut App, code: KeyCode) -> Result<bool> {
             app.archive_fmt = Some(ops::ArchiveFmt::Zip);
             app.input_buffer = format!(
                 "{}.zip",
-                app.selected()
-                    .map(|e| e.name.as_str())
-                    .unwrap_or("archive")
+                app.selected().map(|e| e.name.as_str()).unwrap_or("archive")
             );
         }
         KeyCode::Char('g') => {
@@ -121,9 +191,7 @@ fn handle_archive_menu(app: &mut App, code: KeyCode) -> Result<bool> {
             app.archive_fmt = Some(ops::ArchiveFmt::TarGz);
             app.input_buffer = format!(
                 "{}.tar.gz",
-                app.selected()
-                    .map(|e| e.name.as_str())
-                    .unwrap_or("archive")
+                app.selected().map(|e| e.name.as_str()).unwrap_or("archive")
             );
         }
         KeyCode::Char('x') => {
@@ -132,10 +200,10 @@ fn handle_archive_menu(app: &mut App, code: KeyCode) -> Result<bool> {
         }
         _ => {}
     }
-    Ok(false)
+    Ok(Action::Continue)
 }
 
-fn handle_crypto_menu(app: &mut App, code: KeyCode) -> Result<bool> {
+fn handle_crypto_menu(app: &mut App, code: KeyCode) -> Result<Action> {
     match code {
         KeyCode::Esc => {
             app.input_mode = InputMode::Normal;
@@ -153,10 +221,10 @@ fn handle_crypto_menu(app: &mut App, code: KeyCode) -> Result<bool> {
         }
         _ => {}
     }
-    Ok(false)
+    Ok(Action::Continue)
 }
 
-fn handle_text_input(app: &mut App, code: KeyCode) -> Result<bool> {
+fn handle_text_input(app: &mut App, code: KeyCode) -> Result<Action> {
     use InputMode::*;
     match code {
         KeyCode::Esc => {
@@ -167,35 +235,36 @@ fn handle_text_input(app: &mut App, code: KeyCode) -> Result<bool> {
         KeyCode::Enter => {
             let buf = app.input_buffer.trim().to_string();
             let mode = app.input_mode.clone();
-            if !buf.is_empty() {
-                let res = match mode {
-                    Rename => app.rename_selected(&buf),
-                    BulkRename => app.bulk_rename(&buf),
-                    NewFile => app.create_file(&buf),
-                    NewDir => app.create_dir(&buf),
-                    Search => {
-                        app.search(&buf);
-                        Ok(())
-                    }
-                    GotoPath => app.goto_path(&buf),
-                    ArchiveName => ops::compress_selected(app, &buf),
-                    CryptoPass => ops::run_crypto(app, &buf),
-                    ShellCmd => app.run_shell_cmd(&buf),
-                    OpenWith => {
-                        let r = app.open_with(&buf);
-                        if r.is_ok() {
-                            app.set_status(&format!("Opened with: {}", buf), false);
-                        }
-                        r
-                    }
-                    _ => Ok(()),
-                };
-                if let Err(e) = res {
-                    app.set_status(&e.to_string(), true);
-                }
-            }
             app.input_mode = Normal;
             app.input_buffer.clear();
+            if !buf.is_empty() {
+                match mode {
+                    OpenWith => match app.open_with(&buf)? {
+                        Some((prog, args, mode)) => return Ok(Action::Spawn(prog, args, mode)),
+                        None => {}
+                    },
+                    _ => {
+                        let res = match mode {
+                            Rename => app.rename_selected(&buf),
+                            BulkRename => app.bulk_rename(&buf),
+                            NewFile => app.create_file(&buf),
+                            NewDir => app.create_dir(&buf),
+                            Search => {
+                                app.search(&buf);
+                                Ok(())
+                            }
+                            GotoPath => app.goto_path(&buf),
+                            ArchiveName => ops::compress_selected(app, &buf),
+                            CryptoPass => ops::run_crypto(app, &buf),
+                            ShellCmd => app.run_shell_cmd(&buf),
+                            _ => Ok(()),
+                        };
+                        if let Err(e) = res {
+                            app.set_status(&e.to_string(), true);
+                        }
+                    }
+                }
+            }
         }
         KeyCode::Backspace => {
             app.input_buffer.pop();
@@ -205,14 +274,14 @@ fn handle_text_input(app: &mut App, code: KeyCode) -> Result<bool> {
         }
         _ => {}
     }
-    Ok(false)
+    Ok(Action::Continue)
 }
 
 // ── Visual-line mode ─────────────────────────────────────────────────────────
 
-fn handle_visual(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+fn handle_visual(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Action> {
     if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
-        return Ok(true);
+        return Ok(Action::Quit);
     }
 
     match code {
@@ -271,18 +340,18 @@ fn handle_visual(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<boo
 
         _ => {}
     }
-    Ok(false)
+    Ok(Action::Continue)
 }
 
 // ── Normal mode ──────────────────────────────────────────────────────────────
 
-fn handle_normal(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool> {
+fn handle_normal(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Action> {
     if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
-        return Ok(true);
+        return Ok(Action::Quit);
     }
 
     match code {
-        KeyCode::Char('q') => return Ok(true),
+        KeyCode::Char('q') => return Ok(Action::Quit),
         KeyCode::Char('?') => app.show_help = !app.show_help,
         KeyCode::Esc => {
             app.show_help = false;
@@ -309,7 +378,11 @@ fn handle_normal(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<boo
                 app.list_state.select(Some(n - 1));
             }
         }
-        KeyCode::Enter => app.enter_selected()?,
+        KeyCode::Enter => {
+            if let Some((prog, args, mode)) = app.enter_selected()? {
+                return Ok(Action::Spawn(prog, args, mode));
+            }
+        }
         KeyCode::Backspace | KeyCode::Char('u') => app.go_parent()?,
         KeyCode::Char('~') => {
             if let Some(h) = app::home_dir() {
@@ -322,11 +395,8 @@ fn handle_normal(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<boo
         KeyCode::Char(']') => app.preview_scroll = app.preview_scroll.saturating_add(3),
 
         // ── Selection (vim-style) ─────────────────────────────────────────
-        // Space: toggle current item and advance (like ranger)
         KeyCode::Char(' ') => app.toggle_select_current(),
-        // V: enter visual-line mode
         KeyCode::Char('V') => app.enter_visual(),
-        // v: select all
         KeyCode::Char('v') => app.select_all(),
 
         // ── File ops (multi-aware) ────────────────────────────────────────
@@ -344,7 +414,6 @@ fn handle_normal(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<boo
             }
             app.input_mode = InputMode::Rename;
         }
-        // R: bulk rename (selected items or cursor item)
         KeyCode::Char('R') => {
             app.input_mode = InputMode::BulkRename;
             app.input_buffer.clear();
@@ -381,7 +450,7 @@ fn handle_normal(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<boo
         // ── cd-on-exit ────────────────────────────────────────────────────
         KeyCode::Char('W') => {
             app.cd_on_exit = Some(app.current_dir.clone());
-            return Ok(true);
+            return Ok(Action::Quit);
         }
 
         // ── Sort ──────────────────────────────────────────────────────────
@@ -447,5 +516,5 @@ fn handle_normal(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<boo
 
         _ => {}
     }
-    Ok(false)
+    Ok(Action::Continue)
 }
