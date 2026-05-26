@@ -1,1 +1,6 @@
 /target
+*.exe
+*.dll
+*.so
+*.dylib
+Cargo.lock
